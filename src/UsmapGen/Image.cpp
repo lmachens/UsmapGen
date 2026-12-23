@@ -102,6 +102,7 @@ std::expected<void, Error> Image::open() {
     readFile(pe + 24 + optionalSize, table);
     if (error)
         return std::unexpected(*error);
+    bool codeIsWritable = false;
     Section firstExecutable;
     Section firstReadOnly;
     Section firstWritable;
@@ -121,14 +122,21 @@ std::expected<void, Error> Image::open() {
         std::uint32_t characteristics;
         std::memcpy(&characteristics, entry + 36, sizeof(characteristics));
         const std::uint32_t access = characteristics & (sectionExecute | sectionWrite);
+        if (name == ".text")
+            codeIsWritable = (access & sectionWrite) != 0;
         const bool initializedData = (characteristics & sectionInitializedData) != 0;
         Section* const first = access == sectionExecute ? &firstExecutable : !initializedData ? nullptr : access == 0 ? &firstReadOnly : access == sectionWrite ? &firstWritable : nullptr;
         if (first != nullptr && first->virtualSize == 0)
             *first = section;
     }
     //! A protector can rename the sections; the linker still puts code, read-only data and writable data ahead of what the protector adds.
-    if (code.virtualSize == 0)
+    if (code.virtualSize == 0) {
         code = firstExecutable;
+    } else if (codeIsWritable && firstExecutable.virtualSize != 0 && firstExecutable.address < code.address) {
+        //! Denuvo names its own section .text, writable and behind the renamed code, and moves whole functions there behind a jump.
+        movedCode = code;
+        code = firstExecutable;
+    }
     if (readOnlyData.virtualSize == 0)
         readOnlyData = firstReadOnly;
     if (data.virtualSize == 0)

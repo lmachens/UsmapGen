@@ -34,8 +34,12 @@ public:
     std::optional<FileVersion> readFileVersion();
 
     const Section& getCode() const { return code; }
+    //! The section that holds the instructions at an address: the code, or the functions that a protector moved out of it.
+    const Section* findCode(std::uint64_t address) const { return code.contains(address) ? &code : movedCode.contains(address) ? &movedCode : nullptr; }
     const Section& getReadOnlyData() const { return readOnlyData; }
+    const Section& getWritableData() const { return data; }
     std::uint64_t getEntryPoint() const { return entryPoint; }
+    bool hasMovedCode() const { return movedCode.virtualSize != 0; }
     bool isCode(std::uint64_t address) const { return code.contains(address); }
     bool isData(std::uint64_t address) const { return readOnlyData.contains(address) || data.contains(address); }
     bool isWritableData(std::uint64_t address) const { return data.contains(address); }
@@ -74,6 +78,7 @@ private:
     std::uint64_t base = 0;
     std::vector<Section> sections;
     Section code;
+    Section movedCode;
     Section readOnlyData;
     Section data;
     std::uint64_t functionTable = 0;

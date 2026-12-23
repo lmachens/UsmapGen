@@ -49,6 +49,9 @@ struct ClassRecordLayout {
 constexpr std::array<ClassRecordLayout, 4> classRecordLayouts{{{0x28, 0x10}, {0x30, 0x10}, {0x20, 0x08}, {0x28, 0x08}}};
 constexpr std::array<std::uint8_t, 2> structRecordStrides{0x28, 0x30};
 constexpr std::uint8_t recordName = 0x10;
+constexpr std::uint64_t maxParamsSize = 0x50;
+//! RF_Public | RF_Transient | RF_MarkAsNative
+constexpr std::uint32_t nativeObjectFlags = 0x45;
 constexpr std::uint8_t enumRecordStride = 0x20;
 constexpr std::uint8_t enumRecordName = 0x08;
 
@@ -75,6 +78,12 @@ struct TypeRecord {
 };
 
 enum class ParamsKind : std::uint8_t { Struct, Enum, Class, Package };
+
+//! The name and package that a registration record gives a type.
+struct Registration {
+    std::uint64_t name;
+    std::uint64_t package;
+};
 
 struct ClassInfo {
     std::uint32_t name;
@@ -224,9 +233,16 @@ private:
     void collectPackageTypes();
 
     bool isParams(std::uint64_t params, ParamsKind kind);
+    bool isEnumTable(std::uint64_t params);
+    void addRegistration(std::uint64_t function, std::uint64_t name, std::uint64_t package);
     std::uint64_t findParams(std::uint64_t function, ParamsKind kind);
     void collectParams(std::uint64_t function, ParamsKind kind, std::vector<std::uint64_t>& found);
     std::uint32_t packageOf(std::uint64_t params);
+    void indexParams();
+    std::uint64_t findRegisteredParams(std::uint64_t function, ParamsKind kind);
+    std::uint64_t findGetterParams(std::uint64_t getter);
+    void collectHiddenRecords();
+    void checkIndexedParams();
 
     bool isWideName(std::uint64_t address);
     bool isName(std::uint64_t address);
@@ -283,6 +299,13 @@ private:
     std::vector<std::uint64_t> structQueue;
     std::vector<TypeRecord> enumQueue;
     std::unordered_map<std::uint64_t, std::uint64_t> paramsOfFunction;
+    std::unordered_map<std::uint64_t, Registration> registrations;
+    std::unordered_set<std::uint64_t> readRecords;
+    std::uint64_t classRecordName = 0;
+    bool paramsIndexed = false;
+    std::vector<std::uint64_t> indexedStructs;
+    std::vector<std::uint64_t> indexedEnums;
+    std::vector<std::uint64_t> indexedClasses;
     std::unordered_map<std::uint64_t, std::uint32_t> structNames;
     std::unordered_map<std::uint64_t, std::uint32_t> enumNames;
     std::unordered_set<std::string> usedEnumNames;
@@ -490,22 +513,30 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
         image.fail("The registration records of the classes or structs have an unknown layout.");
         return;
     }
+    classRecordName = classLayout->name;
     for (const Batch& batch : batches) {
         for (std::uint64_t i = 0; i < batch.counts[0]; i++) {
             const std::uint64_t record = batch.arrays[0] + i * classLayout->stride;
+            readRecords.insert(record);
             const std::uint64_t construct = image.read<std::uint64_t>(record);
             const std::uint64_t getter = classLayout->name == recordName ? image.read<std::uint64_t>(record + 8) : construct;
             classRecords.push_back({construct, getter, image.read<std::uint64_t>(record + classLayout->name)});
         }
-        for (std::uint64_t i = 0; i < batch.counts[1]; i++)
-            registeredStructs.push_back(image.read<std::uint64_t>(batch.arrays[1] + i * structStride));
+        for (std::uint64_t i = 0; i < batch.counts[1]; i++) {
+            const std::uint64_t record = batch.arrays[1] + i * structStride;
+            readRecords.insert(record);
+            registeredStructs.push_back(image.read<std::uint64_t>(record));
+            addRegistration(registeredStructs.back(), image.read<std::uint64_t>(record + recordName), batch.package);
+        }
         for (std::uint64_t i = 0; i < batch.counts[2]; i++) {
             const std::uint64_t record = batch.arrays[2] + i * enumRecordStride;
+            readRecords.insert(record);
             if (!isWideName(image.read<std::uint64_t>(record + enumRecordName))) {
                 image.fail(std::format("The enum registration record at {:#x} has no name.", record));
                 return;
             }
             registeredEnums.push_back(image.read<std::uint64_t>(record));
+            addRegistration(registeredEnums.back(), image.read<std::uint64_t>(record + enumRecordName), batch.package);
         }
     }
 }
@@ -687,21 +718,9 @@ bool Reflection::isParams(const std::uint64_t params, const ParamsKind kind) {
     }
     case ParamsKind::Struct:
         return image.isCode(field(0)) && codeOrNull(8) && codeOrNull(structOps) && isIdentifier(field(structName));
-    case ParamsKind::Enum: {
-        if (layout == nullptr || !image.isCode(field(0)) || !codeOrNull(8) || !isIdentifier(field(enumName)) || !isIdentifier(field(layout->enumEnumerators - 8)))
-            return false;
-        const std::uint64_t values = field(layout->enumEnumerators);
-        const std::int64_t count = layout->enumEnumeratorCount16 ? image.read<std::int16_t>(params + layout->enumEnumeratorCount)
-                                                                 : image.read<std::int32_t>(params + layout->enumEnumeratorCount);
-        //! An enum without enumerators has no enumerator array; a delegate's FFunctionParams has other data there.
-        if (count < 0 || count >= maxEnumerators || (count == 0 ? values != 0 : !image.isData(values)))
-            return false;
-        for (std::int64_t i = 0; i < count; i++)
-            if (!isIdentifier(image.read<std::uint64_t>(values + std::uint64_t(i) * enumeratorSize)))
-                return false;
+    case ParamsKind::Enum:
         //! The outer of an enum is its package; the outer of a delegate can be a class.
-        return findParams(field(0), ParamsKind::Package) != 0;
-    }
+        return isEnumTable(params) && findParams(field(0), ParamsKind::Package) != 0;
     case ParamsKind::Class: {
         if (layout == nullptr || !image.isCode(field(0)))
             return false;
@@ -717,6 +736,34 @@ bool Reflection::isParams(const std::uint64_t params, const ParamsKind kind) {
     }
     }
     return false;
+}
+
+bool Reflection::isEnumTable(const std::uint64_t params) {
+    if (!image.isData(params))
+        return false;
+    const auto field = [&](std::uint64_t offset) { return image.read<std::uint64_t>(params + offset); };
+    const auto codeOrNull = [&](std::uint64_t offset) { return field(offset) == 0 || image.isCode(field(offset)); };
+    if (layout == nullptr || !image.isCode(field(0)) || !codeOrNull(8) || !isIdentifier(field(enumName)) || !isIdentifier(field(layout->enumEnumerators - 8)))
+        return false;
+    const std::uint64_t values = field(layout->enumEnumerators);
+    const std::int64_t count = layout->enumEnumeratorCount16 ? image.read<std::int16_t>(params + layout->enumEnumeratorCount)
+                                                             : image.read<std::int32_t>(params + layout->enumEnumeratorCount);
+    //! An enum without enumerators has no enumerator array; a delegate's FFunctionParams has other data there.
+    if (count < 0 || count >= maxEnumerators || (count == 0 ? values != 0 : !image.isData(values)))
+        return false;
+    for (std::int64_t i = 0; i < count; i++)
+        if (!isIdentifier(image.read<std::uint64_t>(values + std::uint64_t(i) * enumeratorSize)))
+            return false;
+    return true;
+}
+
+//! Two functions that share one target cannot be told apart, so they must not register two types.
+void Reflection::addRegistration(const std::uint64_t function, const std::uint64_t name, const std::uint64_t package) {
+    if (!image.hasMovedCode())
+        return;
+    const auto [known, inserted] = registrations.emplace(code.followThunks(function), Registration{name, package});
+    if (!inserted && image.readUtf16(known->second.name) != image.readUtf16(name))
+        image.fail(std::format("The function at {:#x} registers both {} and {}.", function, image.readUtf16(known->second.name), image.readUtf16(name)));
 }
 
 //! Z_Construct passes its parameter table to UECodeGen_Private::Construct*(Out, Params), and can build it as a function-local static first.
@@ -747,9 +794,163 @@ std::uint64_t Reflection::findParams(std::uint64_t function, const ParamsKind ki
         image.fail(std::format("The function at {:#x} references {} parameter tables of one kind, at {:#x} and {:#x}.", function, found.size(), found[0], found[1]));
         found.clear();
     }
-    const std::uint64_t params = found.empty() ? 0 : found[0];
-    paramsOfFunction.emplace(key, params);
+    const std::uint64_t params = found.empty() ? findRegisteredParams(function, kind) : found[0];
+    if (!found.empty() && (kind == ParamsKind::Struct || kind == ParamsKind::Enum))
+        if (const auto registration = registrations.find(function); registration != registrations.end()) {
+            const std::string name = image.readUtf8(image.read<std::uint64_t>(params + (kind == ParamsKind::Struct ? structName : enumName)));
+            if (name != image.readUtf16(registration->second.name))
+                image.fail(std::format("The function at {:#x} registers {} but references the parameters of {}.", function, image.readUtf16(registration->second.name), name));
+        }
+    //! Before the layout is known, the tables of moved functions cannot be looked up yet.
+    if (params != 0 || layout != nullptr || !image.hasMovedCode())
+        paramsOfFunction.emplace(key, params);
     return params;
+}
+
+//! The parameter tables themselves are plain data, whatever a protector did to the functions that pass them on.
+void Reflection::indexParams() {
+    paramsIndexed = true;
+    const auto isStruct = [&](std::uint64_t params) {
+        //! With 16-bit counts, ObjectFlags follows the counts, the size and the alignment.
+        if (layout->structPropertyCount16 && image.read<std::uint32_t>(params + layout->structPropertyCount + 8) != nativeObjectFlags)
+            return false;
+        const std::uint32_t count = readPropertyCount(params + layout->structPropertyCount, layout->structPropertyCount16);
+        const std::uint64_t array = image.read<std::uint64_t>(params + layout->structProperties);
+        if (count > maxProperties || (count == 0 ? array != 0 : !image.isData(array)))
+            return false;
+        for (std::uint32_t i = 0; i < count; i++)
+            if (const std::uint64_t property = image.read<std::uint64_t>(array + 8ull * i); !image.isData(property) || !isName(image.read<std::uint64_t>(property + layout->propertyName)))
+                return false;
+        return true;
+    };
+    //! ObjectFlags comes before a 16-bit enumerator count.
+    const auto isEnum = [&](std::uint64_t params) {
+        return isEnumTable(params) &&
+               (!layout->enumEnumeratorCount16 || image.read<std::uint32_t>(params + layout->enumEnumeratorCount - 4) == nativeObjectFlags);
+    };
+    for (const Section* const section : {&image.getReadOnlyData(), &image.getWritableData()}) {
+        //! Initializers can have filled tables in the part of .data without file data.
+        const std::uint64_t end = section->address + section->virtualSize;
+        for (std::uint64_t params = section->address; params + maxParamsSize <= end && !image.getError(); params += 8) {
+            if (!image.isCode(image.read<std::uint64_t>(params)))
+                continue;
+            if (isParams(params, ParamsKind::Struct) && isStruct(params))
+                indexedStructs.push_back(params);
+            else if (isEnum(params))
+                indexedEnums.push_back(params);
+            else if (isParams(params, ParamsKind::Class))
+                indexedClasses.push_back(params);
+        }
+    }
+}
+
+//! A protector can obfuscate a function that it moves. Its registration then still names the type, and one table of the package has that name.
+std::uint64_t Reflection::findRegisteredParams(const std::uint64_t function, const ParamsKind kind) {
+    if ((kind != ParamsKind::Struct && kind != ParamsKind::Enum) || layout == nullptr || !image.hasMovedCode())
+        return 0;
+    const auto registration = registrations.find(function);
+    if (registration == registrations.end())
+        return 0;
+    if (!paramsIndexed)
+        indexParams();
+    const std::string name = image.readUtf16(registration->second.name);
+    const std::string package = image.readUtf16(registration->second.package);
+    std::uint64_t match = 0;
+    for (const std::uint64_t params : kind == ParamsKind::Struct ? indexedStructs : indexedEnums) {
+        if (image.readUtf8(image.read<std::uint64_t>(params + (kind == ParamsKind::Struct ? structName : enumName))) != name)
+            continue;
+        const std::uint64_t outer = findParams(image.read<std::uint64_t>(params), ParamsKind::Package);
+        if (outer == 0 || image.readUtf8(image.read<std::uint64_t>(outer)) != package)
+            continue;
+        if (match != 0) {
+            image.fail(std::format("{} in {} has two parameter tables, at {:#x} and {:#x}.", name, package, match, params));
+            return 0;
+        }
+        match = params;
+    }
+    //! StaticStruct and StaticEnum pass the obfuscated Z_Construct on, which properties reference without its name.
+    if (match != 0)
+        for (const Call& call : code.findCalls(function))
+            if (const std::uint64_t construct = code.followThunks(call.getConstant(0).value_or(0)); construct != function && image.findCode(construct) != nullptr) {
+                if (std::uint64_t& known = paramsOfFunction[construct << 2 | std::uint64_t(kind)]; known == 0 || known == match)
+                    known = match;
+                else
+                    image.fail(std::format("The function at {:#x} constructs two types, at {:#x} and {:#x}.", construct, known, match));
+            }
+    return match;
+}
+
+//! FClassParams starts with the StaticClass function of the class.
+std::uint64_t Reflection::findGetterParams(const std::uint64_t getter) {
+    if (!paramsIndexed)
+        indexParams();
+    const std::uint64_t function = code.followThunks(getter);
+    std::uint64_t match = 0;
+    for (const std::uint64_t params : indexedClasses) {
+        if (code.followThunks(image.read<std::uint64_t>(params)) != function)
+            continue;
+        if (match != 0) {
+            image.fail(std::format("The class function at {:#x} has two parameter tables, at {:#x} and {:#x}.", getter, match, params));
+            return 0;
+        }
+        match = params;
+    }
+    return match;
+}
+
+//! A protector can obfuscate the initializer that registers a file. The registration records of the file stay plain data: {functions, name, FRegistrationInfo in .data, ...}.
+void Reflection::collectHiddenRecords() {
+    const Section& section = image.getReadOnlyData();
+    const std::uint64_t end = section.address + std::min(section.virtualSize, section.fileSize);
+    for (std::uint64_t record = section.address; record + 0x20 <= end && !image.getError(); record += 8) {
+        const auto field = [&](std::uint64_t offset) { return image.read<std::uint64_t>(record + offset); };
+        if (!image.isCode(field(0)) || readRecords.contains(record))
+            continue;
+        const auto isNamed = [&](std::uint64_t offset) { return isWideName(field(offset)) && image.isWritableData(field(offset + 8)); };
+        if (isNamed(classRecordName)) {
+            const std::uint64_t getter = classRecordName == recordName ? field(8) : field(0);
+            if (image.isCode(getter) && findGetterParams(getter) != 0) {
+                classRecords.push_back({field(0), getter, field(classRecordName)});
+                continue;
+            }
+        }
+        const auto isTableOf = [&](std::uint64_t nameAt, ParamsKind kind, std::uint64_t tableName) {
+            if (!isNamed(nameAt))
+                return false;
+            const std::uint64_t params = findParams(field(0), kind);
+            return params != 0 && image.readUtf8(image.read<std::uint64_t>(params + tableName)) == image.readUtf16(field(nameAt));
+        };
+        if (isTableOf(recordName, ParamsKind::Struct, structName)) {
+            registeredStructs.push_back(field(0));
+        } else if (isTableOf(enumRecordName, ParamsKind::Enum, enumName)) {
+            registeredEnums.push_back(field(0));
+        }
+    }
+}
+
+//! A table that no registration led to belongs to a type that would be missing. This covers the tables that point to code outside the protector's section, whether or not their package function can be read.
+void Reflection::checkIndexedParams() {
+    if (!paramsIndexed)
+        indexParams();
+    std::unordered_set<std::uint64_t> classParams;
+    for (const ClassInfo& info : classes)
+        classParams.insert(info.params);
+    //! The dependencies of a class end with its package, and its parameters can follow them.
+    const auto isMissing = [&](std::uint64_t params, const auto& known) { return !known.contains(params) && !classParams.contains(params + 8) && !classParams.contains(params + 16); };
+    for (const std::uint64_t params : indexedStructs)
+        if (isMissing(params, structNames))
+            image.fail(std::format("No registration leads to the struct {} at {:#x}.", image.readUtf8(image.read<std::uint64_t>(params + structName)), params));
+    for (const std::uint64_t params : indexedEnums)
+        if (isMissing(params, enumNames))
+            image.fail(std::format("No registration leads to the enum {} at {:#x}.", image.readUtf8(image.read<std::uint64_t>(params + enumName)), params));
+    for (const std::uint64_t params : indexedClasses) {
+        if (classParams.contains(params))
+            continue;
+        const std::uint64_t dependencies = image.read<std::uint64_t>(params + layout->classDependencies);
+        for (std::uint32_t i = 0; i < readDependencyCount(params); i++)
+            if (findParams(image.read<std::uint64_t>(dependencies + 8 * i), ParamsKind::Package) != 0)
+                image.fail(std::format("No registration leads to the class with the parameters at {:#x}.", params));
+    }
 }
 
 //! The OuterFunc of a struct or an enum constructs its package.
@@ -1089,7 +1290,9 @@ void Reflection::collectClasses() {
             continue;
         std::string registeredName = image.readUtf16(record.name);
         const std::uint32_t name = schema.names.add(bodyNameOf(registeredName));
-        const std::uint64_t params = findParams(construct, ParamsKind::Class);
+        std::uint64_t params = findParams(construct, ParamsKind::Class);
+        if (params == 0 && image.hasMovedCode())
+            params = findGetterParams(record.getter);
         classOfFunction.emplace(construct, classes.size());
         classOfFunction.emplace(code.followThunks(record.getter), classes.size());
         classes.push_back({name, params, construct, record.getter, std::move(registeredName)});
@@ -1321,6 +1524,8 @@ std::expected<Schema, Error> Reflection::read() {
         return std::unexpected(*image.getError());
     if (classRecords.empty())
         return std::unexpected(Error{"The executable registers no reflected classes."});
+    if (engine5 && image.hasMovedCode())
+        collectHiddenRecords();
     collectClasses();
     for (const std::uint64_t registrar : registeredStructs) {
         const std::uint64_t params = findParams(registrar, ParamsKind::Struct);
@@ -1348,6 +1553,8 @@ std::expected<Schema, Error> Reflection::read() {
         readStruct(structQueue[i]);
     for (std::size_t i = 0; i < enumQueue.size() && !image.getError(); i++)
         readEnum(enumQueue[i]);
+    if (image.hasMovedCode())
+        checkIndexedParams();
     if (image.getError())
         return std::unexpected(*image.getError());
     return std::move(schema);
