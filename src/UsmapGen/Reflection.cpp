@@ -18,7 +18,6 @@ namespace UsmapGen {
 namespace {
 
 constexpr std::uint64_t maxPointerGap = 32;
-constexpr std::size_t initializerCandidates = 8;
 constexpr std::size_t scannedSlots = 8192;
 constexpr std::uint64_t maxRegistrations = 4096;
 constexpr std::uint32_t maxSingletons = 0xFFFF;
@@ -344,7 +343,7 @@ std::vector<std::uint64_t> Reflection::findInitializers() {
     return initializers;
 }
 
-//! A protector's entry point hides the CRT startup code, but .CRT$XCU stays the longest run of relocated code pointers in .rdata, with zeros between CRT sections.
+//! A protector's entry point hides the CRT startup code, and -fno-rtti vtable clusters can outgrow a unity build's .CRT$XCU in raw slots, but .CRT$XCU has the most distinct code pointers.
 std::vector<std::uint64_t> Reflection::findInitializersInReadOnlyData() {
     const std::vector<std::uint64_t> slots = image.readPointerSlots(image.getReadOnlyData());
     //! A protector can keep only its own relocations (Themida: one block for .tls), none of them in .rdata.
@@ -362,19 +361,56 @@ std::vector<std::uint64_t> Reflection::findInitializersInReadOnlyData() {
         runs.push_back({first, i - first});
         first = i;
     }
-    const std::size_t candidates = std::min(runs.size(), initializerCandidates);
-    std::partial_sort(runs.begin(), runs.begin() + candidates, runs.end(), [](const Run& a, const Run& b) { return a.count > b.count; });
+    std::ranges::sort(runs, std::greater{}, &Run::count);
+    std::vector<std::uint64_t> best;
+    std::size_t bestUnique = 0;
     std::vector<std::uint64_t> table;
-    for (const Run& run : std::span(runs).first(candidates)) {
+    std::vector<std::uint64_t> codeEntries;
+    for (const Run& run : runs) {
+        if (run.count <= bestUnique)
+            break;
         const std::uint64_t begin = slots[run.first];
         const std::uint64_t end = slots[run.first + run.count - 1] + 8;
         table.resize((end - begin) / 8);
         image.read(begin, std::as_writable_bytes(std::span(table)));
-        if (!std::ranges::all_of(table, [&](std::uint64_t entry) { return entry == 0 || image.isCode(entry); }))
+        const auto entryAt = [&](std::size_t index) { return table[(slots[index] - begin) / 8]; };
+        const std::size_t limit = run.first + run.count;
+        std::size_t firstSlot = run.first;
+        while (firstSlot < limit && !image.isCode(entryAt(firstSlot)))
+            firstSlot++;
+        if (firstSlot == limit)
             continue;
-        std::erase(table, 0);
-        return table;
+        std::size_t lastSlot = limit - 1;
+        while (lastSlot > firstSlot && !image.isCode(entryAt(lastSlot)))
+            lastSlot--;
+        if (lastSlot - firstSlot + 1 <= bestUnique)
+            continue;
+        //! Adjacent .rdata constants can extend a relocation run at either end; between the outer code slots only CRT zero sentinels may sit.
+        bool valid = true;
+        for (std::size_t slot = firstSlot; slot <= lastSlot && valid; slot++) {
+            const std::uint64_t entry = entryAt(slot);
+            valid = entry == 0 || image.isCode(entry);
+            if (slot == lastSlot)
+                break;
+            for (std::uint64_t gap = slots[slot] + 8; gap < slots[slot + 1] && valid; gap += 8)
+                valid = table[(gap - begin) / 8] == 0;
+        }
+        if (!valid)
+            continue;
+        const auto trimmed = std::span(table).subspan((slots[firstSlot] - begin) / 8, (slots[lastSlot] - slots[firstSlot]) / 8 + 1);
+        codeEntries.clear();
+        std::ranges::copy_if(trimmed, std::back_inserter(codeEntries), [](std::uint64_t entry) { return entry != 0; });
+        std::vector<std::uint64_t> distinct = codeEntries;
+        std::ranges::sort(distinct);
+        const std::size_t uniqueCount = distinct.size() - std::ranges::unique(distinct).size();
+        //! Vtable clusters repeat inherited virtual methods across classes, whereas dynamic initializers are mostly distinct functions.
+        if (uniqueCount > bestUnique && uniqueCount * 2 > codeEntries.size()) {
+            bestUnique = uniqueCount;
+            best = codeEntries;
+        }
     }
+    if (!best.empty())
+        return best;
     image.fail("The executable has no table of C++ dynamic initializers.");
     return {};
 }
@@ -393,7 +429,7 @@ void scanPointers(Image& image, const Section& section, auto visit) {
     }
 }
 
-//! A memory dump of a protected executable can lack the base relocations; .CRT$XCU then is the longest run of code pointers in .rdata, with zeros between CRT sections.
+//! A memory dump of a protected executable can lack the base relocations; .CRT$XCU then is the run of code pointers in .rdata with the most distinct functions, with zeros between CRT sections.
 std::vector<std::uint64_t> Reflection::findInitializersWithoutRelocations() {
     struct Run {
         std::uint64_t first = 0;
@@ -401,7 +437,25 @@ std::vector<std::uint64_t> Reflection::findInitializersWithoutRelocations() {
         std::size_t count = 0;
     };
     Run run;
-    Run longest;
+    std::vector<std::uint64_t> best;
+    std::size_t bestUnique = 0;
+    std::vector<std::uint64_t> entries;
+    std::vector<std::uint64_t> distinct;
+    const auto finishRun = [&]() {
+        if (run.count > bestUnique) {
+            entries.resize((run.last - run.first) / 8 + 1);
+            image.read(run.first, std::as_writable_bytes(std::span(entries)));
+            std::erase(entries, 0);
+            distinct = entries;
+            std::ranges::sort(distinct);
+            const std::size_t uniqueCount = distinct.size() - std::ranges::unique(distinct).size();
+            if (uniqueCount > bestUnique && uniqueCount * 2 > entries.size()) {
+                bestUnique = uniqueCount;
+                best = entries;
+            }
+        }
+        run = {};
+    };
 
     scanPointers(image, image.getReadOnlyData(), [&](auto slot, auto value, auto) {
         if (image.isCode(value)) {
@@ -411,25 +465,18 @@ std::vector<std::uint64_t> Reflection::findInitializersWithoutRelocations() {
             run.last = slot;
             ++run.count;
         } else if (value || slot - run.last >= maxPointerGap) {
-            if (run.count > longest.count)
-                longest = run;
-
-            run = {};
+            finishRun();
         }
     });
 
-    if (run.count > longest.count)
-        longest = run;
+    finishRun();
 
-    if (longest.count == 0) {
+    if (best.empty()) {
         image.fail("The executable has no table of C++ dynamic initializers.");
         return {};
     }
 
-    std::vector<std::uint64_t> table((longest.last - longest.first) / 8 + 1);
-    image.read(longest.first, std::as_writable_bytes(std::span(table)));
-    std::erase(table, 0);
-    return table;
+    return best;
 }
 
 bool isIdentifierChar(const char16_t c) {
@@ -558,7 +605,7 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
     for (const Batch& batch : batches) {
         for (std::uint64_t i = 0; i < batch.counts[0]; i++) {
             const std::uint64_t record = batch.arrays[0] + i * classLayout->stride;
-            if (image.hasMovedCode()) readRecords.insert(record);
+            readRecords.insert(record);
             const std::uint64_t construct = image.read<std::uint64_t>(record);
             const std::uint64_t getter = classLayout->name == recordName ? image.read<std::uint64_t>(record + 8) : construct;
             classRecords.push_back({construct, getter, image.read<std::uint64_t>(record + classLayout->name)});
@@ -566,7 +613,7 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
 
         for (std::uint64_t i = 0; i < batch.counts[1]; i++) {
             const auto record = batch.arrays[1] + i * structStride;
-            if (image.hasMovedCode()) readRecords.insert(record);
+            readRecords.insert(record);
             registeredStructs.push_back(image.read<std::uint64_t>(record));
             batchTypes.push_back({
                 registeredStructs.back(), image.read<std::uint64_t>(record + recordName),
@@ -576,7 +623,7 @@ void Reflection::readEngine5Records(std::span<const Batch> batches) {
 
         for (std::uint64_t i = 0; i < batch.counts[2]; i++) {
             const std::uint64_t record = batch.arrays[2] + i * enumRecordStride;
-            if (image.hasMovedCode()) readRecords.insert(record);
+            readRecords.insert(record);
             if (!isWideName(image.read<std::uint64_t>(record + enumRecordName))) {
                 image.fail(std::format("The enum registration record at {:#x} has no name.", record));
                 return;
@@ -1791,6 +1838,27 @@ std::expected<Schema, Error> Reflection::read() {
     }
     collectClasses();
     if (image.getError()) return std::unexpected(*image.getError());
+
+    const auto hasMissingSuper = [&]() {
+        for (const ClassInfo& info : classes) {
+            if (info.params == 0)
+                continue;
+            const std::uint64_t first = image.read<std::uint64_t>(image.read<std::uint64_t>(info.params + layout->classDependencies));
+            if (!findClass(first) && findParams(code.followThunks(first), ParamsKind::Package) == 0)
+                return true;
+        }
+        return false;
+    };
+    //! Clang LTO can inline RegisterCompiledInInfo into a loop over .rdata record arrays, leaving base classes out of collectBatches.
+    if (engine5 && !image.hasMovedCode() && hasMissingSuper()) {
+        if (image.getError()) return std::unexpected(*image.getError());
+        indexParams();
+        if (image.getError()) return std::unexpected(*image.getError());
+        collectHiddenRecords();
+        if (image.getError()) return std::unexpected(*image.getError());
+        collectClasses();
+        if (image.getError()) return std::unexpected(*image.getError());
+    }
 
     for (const std::uint64_t registrar : registeredStructs) {
         const std::uint64_t params = findParams(registrar, ParamsKind::Struct);

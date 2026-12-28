@@ -22,6 +22,11 @@ target_link_libraries(usmapgen-deferred-tests PRIVATE UsmapGen::UsmapGen)
 target_compile_options(usmapgen-deferred-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME deferred-registration COMMAND usmapgen-deferred-tests)
 
+add_executable(usmapgen-initializer-tests Initializer.cpp)
+target_link_libraries(usmapgen-initializer-tests PRIVATE UsmapGen::UsmapGen)
+target_compile_options(usmapgen-initializer-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME initializer-table COMMAND usmapgen-initializer-tests)
+
 add_executable(usmapgen-android-tests Android.cpp)
 target_link_libraries(usmapgen-android-tests PRIVATE UsmapGen::UsmapGen)
 target_compile_options(usmapgen-android-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
