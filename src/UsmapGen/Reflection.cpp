@@ -136,7 +136,8 @@ std::optional<PropertyType> usmapTypeOf(Kind kind) {
     case Kind::UnsizedUInt: return PropertyType::UInt32;
     case Kind::UInt64: return PropertyType::UInt64;
     case Kind::Float: return PropertyType::Float;
-    case Kind::Double:
+    case Kind::Double: return PropertyType::Double;
+    //! Temporary until all structs (including forward references) have supplied their layout.
     case Kind::LargeWorldCoordinatesReal: return PropertyType::Double;
     case Kind::Bool: return PropertyType::Bool;
     case Kind::SoftClass: return PropertyType::SoftClass;
@@ -265,10 +266,14 @@ private:
     std::uint32_t readPropertyCount(std::uint64_t at, bool count16);
     std::uint32_t readClassPropertyCount(std::uint64_t params);
     std::uint32_t readDependencyCount(std::uint64_t params);
+    std::uint64_t readStructSize(std::uint64_t params);
+    std::uint64_t readStructAlign(std::uint64_t params);
+    std::uint16_t readPropertyOffset(std::uint64_t property);
+    void checkRealLayout(std::uint64_t params);
     std::optional<Kind> readKind(std::uint64_t property);
     std::uint32_t readArrayDim(std::uint64_t property);
     std::span<const std::uint64_t> readPointers(std::uint64_t array, std::uint32_t count);
-    void readProperties(std::uint64_t array, std::uint32_t count, std::string_view owner, Struct& out);
+    void readProperties(std::uint64_t array, std::uint32_t count, std::string_view owner, Struct& out, std::uint64_t params = 0);
     bool readType(std::uint64_t property, PropertyCursor& cursor, int depth);
 
     std::uint32_t resolveStruct(std::uint64_t function);
@@ -315,6 +320,11 @@ private:
     std::unordered_set<std::string> usedEnumNames;
 
     std::vector<std::uint64_t> pointers;
+    std::vector<std::size_t> realTypes;
+    std::vector<std::uint64_t> fields;
+    std::optional<PropertyType> realType;
+    bool fitsFloat = true;
+    bool fitsDouble = true;
     std::vector<EnumName> enumerators;
     std::string currentOwner;
 };
@@ -1176,9 +1186,104 @@ std::uint32_t Reflection::readDependencyCount(const std::uint64_t params) {
     return layout->classPropertyCountPacked ? value & 0xF : value;
 }
 
+std::uint64_t Reflection::readStructSize(const std::uint64_t params) {
+    return layout->structPropertyCount16 ? image.read<std::uint16_t>(params + layout->structSize)
+                                         : image.read<std::uint64_t>(params + layout->structSize);
+}
+
+std::uint64_t Reflection::readStructAlign(const std::uint64_t params) {
+    return layout->structPropertyCount16 ? image.read<std::uint16_t>(params + layout->structAlign)
+                                         : image.read<std::uint64_t>(params + layout->structAlign);
+}
+
+std::uint16_t Reflection::readPropertyOffset(const std::uint64_t property) {
+    return image.read<std::uint16_t>(property + layout->propertyOffset);
+}
+
+//! Only contiguous engine tuples prove FReal width; gaps in arbitrary structs can hide padding or unreflected fields.
+void Reflection::checkRealLayout(const std::uint64_t params) {
+    const auto members = std::span(fields);
+    const auto isReal = [&](std::uint64_t field) { return readKind(field) == Kind::LargeWorldCoordinatesReal; };
+    if (std::ranges::none_of(members, isReal))
+        return;
+
+    const auto size = params ? readStructSize(params) : 0;
+    const auto align = params ? readStructAlign(params) : 0;
+    if (params && (!size || !align || (align & (align - 1)) || size % align)) {
+        image.fail(std::format("Invalid LargeWorldCoordinatesReal size or alignment in {}.", currentOwner));
+        return;
+    }
+    std::ranges::sort(fields, {}, [&](auto field) { return readPropertyOffset(field); });
+    const auto fits = [&](std::uint64_t width) {
+        if (params && align < width)
+            return false;
+        std::uint64_t scalarEnd = 0;
+        for (std::size_t i = 0; i < members.size(); i++) {
+            const auto offset = readPropertyOffset(members[i]);
+            const auto kind = readKind(members[i]);
+            if (!kind)
+                return false;
+            if (*kind != Kind::LargeWorldCoordinatesReal) {
+                std::uint64_t bytes = 0;
+                switch (*kind) {
+                case Kind::Byte: case Kind::Int8: bytes = 1; break;
+                case Kind::Int16: case Kind::UInt16: bytes = 2; break;
+                case Kind::Int: case Kind::UInt32: case Kind::Float: bytes = 4; break;
+                case Kind::Int64: case Kind::UInt64: case Kind::Double: bytes = 8; break;
+                default: break;
+                }
+                if (bytes)
+                    scalarEnd = std::max(scalarEnd, offset + bytes * readArrayDim(members[i]));
+                continue;
+            }
+            const auto end = offset + width * readArrayDim(members[i]);
+            if (offset < scalarEnd || offset % width || (params && end > size) ||
+                (i && readPropertyOffset(members[i - 1]) == offset) ||
+                (i + 1 < members.size() && end > readPropertyOffset(members[i + 1])))
+                return false;
+        }
+        return true;
+    };
+    fitsFloat &= fits(4);
+    fitsDouble &= fits(8);
+
+    if (!params)
+        return;
+    constexpr std::array<std::string_view, 4> axes{"X", "Y", "Z", "W"};
+    constexpr std::array<std::string_view, 3> angles{"Pitch", "Yaw", "Roll"};
+    std::span<const std::string_view> names;
+    if (currentOwner == "Vector") names = std::span(axes).first(3);
+    else if (currentOwner == "Vector2D") names = std::span(axes).first(2);
+    else if (currentOwner == "Vector4" || currentOwner == "Quat") names = axes;
+    else if (currentOwner == "Rotator") names = angles;
+    else return;
+
+    const auto matches = [&](std::uint64_t width) {
+        if (members.size() != names.size() || size != width * names.size() || image.read<std::uint64_t>(params + structSuper))
+            return false;
+        for (std::size_t i = 0; i < members.size(); i++) {
+            const auto field = members[i];
+            if (!isReal(field) || readArrayDim(field) != 1 || readPropertyOffset(field) != i * width ||
+                image.readUtf8(image.read<std::uint64_t>(field + layout->propertyName)) != names[i])
+                return false;
+        }
+        return true;
+    };
+    if (matches(4)) {
+        realType = PropertyType::Float;
+        fitsDouble = false;
+    } else if (matches(8)) {
+        realType = PropertyType::Double;
+        fitsFloat = false;
+    } else {
+        image.fail(std::format("Invalid LargeWorldCoordinatesReal tuple in {}.", currentOwner));
+    }
+}
+
 std::uint64_t Reflection::scoreLayout(const Layout& candidate, std::span<const std::uint64_t> sample) {
     const std::uint32_t maxRaw = &candidate == &layout418 ? maxEngine418Kind : maxGenFlagsKind;
     std::uint64_t score = 0;
+    bool vectorStride = false;
     for (const std::uint64_t params : sample) {
         const std::uint64_t array = image.read<std::uint64_t>(params + candidate.structProperties);
         const std::uint32_t count = readPropertyCount(params + candidate.structPropertyCount, candidate.structPropertyCount16);
@@ -1197,10 +1302,26 @@ std::uint64_t Reflection::scoreLayout(const Layout& candidate, std::span<const s
                 break;
             valid++;
         }
-        if (valid == count)
-            score += 1 + count;
+        if (valid != count)
+            continue;
+        score += 1 + count;
+        //! Without struct references, UE5.0 and 5.1 can tie. Only use a complete FVector stride as a tiebreaker.
+        if (engine5 && count == 3 && (&candidate == &layout422 || &candidate == &layout51) &&
+            image.readUtf8(image.read<std::uint64_t>(params + structName)) == "Vector") {
+            const auto size = image.read<std::uint64_t>(params + candidate.structSize);
+            if (size != 12 && size != 24)
+                continue;
+            std::array<std::uint16_t, 3> offsets{};
+            for (std::size_t i = 0; i < offsets.size(); i++) {
+                const auto field = image.read<std::uint64_t>(array + 8 * i);
+                offsets[i] = image.read<std::uint16_t>(field + candidate.propertyOffset);
+            }
+            std::ranges::sort(offsets);
+            if (offsets[0] == 0 && offsets[1] == size / 3 && offsets[2] == 2 * size / 3)
+                vectorStride = true;
+        }
     }
-    return score;
+    return score * 2 + vectorStride;
 }
 
 void Reflection::detectLayout() {
@@ -1354,6 +1475,8 @@ bool Reflection::readType(const std::uint64_t property, PropertyCursor& cursor, 
     if (*kind == Kind::Enum)
         node.name = resolveEnum(reference);
     schema.types.push_back(node);
+    if (*kind == Kind::LargeWorldCoordinatesReal)
+        realTypes.push_back(schema.types.size() - 1);
     const std::string parent = image.readUtf8(image.read<std::uint64_t>(property + layout->propertyName));
     for (std::size_t i = 0; i < childCountOf(*kind); i++) {
         if (cursor.isEmpty()) {
@@ -1380,8 +1503,10 @@ bool Reflection::readType(const std::uint64_t property, PropertyCursor& cursor, 
 }
 
 //! ConstructFProperty puts each new property first in the field list.
-void Reflection::readProperties(const std::uint64_t array, const std::uint32_t count, const std::string_view owner, Struct& out) {
+void Reflection::readProperties(const std::uint64_t array, const std::uint32_t count, const std::string_view owner, Struct& out, const std::uint64_t params) {
     currentOwner = owner;
+    fields.clear();
+    const auto firstReal = realTypes.size();
     out.firstProperty = std::uint32_t(schema.properties.size());
     if (count > maxProperties) {
         image.fail(std::format("{} has {} properties.", owner, count));
@@ -1393,6 +1518,7 @@ void Reflection::readProperties(const std::uint64_t array, const std::uint32_t c
         const std::uint32_t name = schema.names.add(image.readUtf8(image.read<std::uint64_t>(entry + layout->propertyName)));
         const std::uint32_t arrayDim = readArrayDim(entry);
         const std::uint32_t firstType = std::uint32_t(schema.types.size());
+        fields.push_back(entry);
         if (!readType(entry, cursor, 0))
             return;
         //! A usmap property holds at most 255 elements of a static array; consecutive entries of the same property hold the rest.
@@ -1402,6 +1528,8 @@ void Reflection::readProperties(const std::uint64_t array, const std::uint32_t c
             rest -= part;
         }
     }
+    if (!image.getError() && firstReal != realTypes.size())
+        checkRealLayout(params);
     const auto own = std::span(schema.properties).subspan(out.firstProperty);
     std::reverse(own.begin(), own.end());
     std::uint32_t index = 0;
@@ -1723,7 +1851,7 @@ void Reflection::readStruct(const std::uint64_t params) {
     if (super != 0)
         entry.super = resolveStruct(super);
     const std::uint32_t count = readPropertyCount(params + layout->structPropertyCount, layout->structPropertyCount16);
-    readProperties(image.read<std::uint64_t>(params + layout->structProperties), count, schema.names.getNames()[name], entry);
+    readProperties(image.read<std::uint64_t>(params + layout->structProperties), count, schema.names.getNames()[name], entry, params);
     schema.structs.push_back(entry);
 }
 
@@ -1885,6 +2013,15 @@ std::expected<Schema, Error> Reflection::read() {
 
     for (std::size_t i = 0; i < structQueue.size() && !image.getError(); i++) {
         readStruct(structQueue[i]);
+    }
+
+    if (!image.getError() && !realTypes.empty()) {
+        if (!fitsFloat && !fitsDouble)
+            return std::unexpected(Error{"The executable has conflicting LargeWorldCoordinatesReal layouts."});
+        if (!realType)
+            return std::unexpected(Error{"The executable does not determine the LargeWorldCoordinatesReal precision."});
+        for (const auto index : realTypes)
+            schema.types[index].type = *realType;
     }
 
     for (std::size_t i = 0; i < enumQueue.size() && !image.getError(); i++) {

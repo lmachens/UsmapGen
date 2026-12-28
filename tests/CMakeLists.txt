@@ -27,6 +27,11 @@ target_link_libraries(usmapgen-initializer-tests PRIVATE UsmapGen::UsmapGen)
 target_compile_options(usmapgen-initializer-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME initializer-table COMMAND usmapgen-initializer-tests)
 
+add_executable(usmapgen-lwc-tests LargeWorldCoordinates.cpp)
+target_link_libraries(usmapgen-lwc-tests PRIVATE UsmapGen::UsmapGen)
+target_compile_options(usmapgen-lwc-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME lwc-precision COMMAND usmapgen-lwc-tests)
+
 add_executable(usmapgen-android-tests Android.cpp)
 target_link_libraries(usmapgen-android-tests PRIVATE UsmapGen::UsmapGen)
 target_compile_options(usmapgen-android-tests PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
