@@ -3,10 +3,13 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <vector>
 
 #include "UsmapGen/Enum.h"
 #include "UsmapGen/Image.h"
+#include "UsmapGen/Reflection.h"
 
 namespace {
 
@@ -279,6 +282,186 @@ void testProtectorTextSection() {
     check(bool(writableImage.open()) && writableImage.isCode(linkerCode) && !writableImage.hasMovedCode(), "a writable .text in front stays the code");
 }
 
+//! UE 4 game builds compare FName without case in UEnum::GetIndexByName, so existing Max members suppress synthetic _MAX.
+void testExistingMaxWithoutCase() {
+    struct Item {
+        const char* full;
+        std::uint64_t value;
+    };
+    struct EnumSpec {
+        const char* name;
+        const char16_t* wide;
+        std::span<const Item> input;
+        std::span<const std::string_view> expected;
+    };
+    static constexpr Item condIn[] = {{"COND_None", 0}, {"COND_InitialOnly", 1}, {"COND_Max", 16}};
+    static constexpr std::string_view condOut[] = {"COND_None", "COND_InitialOnly", "COND_Max"};
+    static constexpr Item chaosIn[] = {{"EEmissionPatternTypeEnum::Chaos_First", 0}, {"EEmissionPatternTypeEnum::Chaos_Max", 2}};
+    static constexpr std::string_view chaosOut[] = {"Chaos_First", "Chaos_Max"};
+    static constexpr Item boxIn[] = {{"EAlignObjectsBoxPoint::Center", 0}, {"EAlignObjectsBoxPoint::Bottom", 1}, {"EAlignObjectsBoxPoint::Max", 8}};
+    static constexpr std::string_view boxOut[] = {"Center", "Bottom", "Max"};
+    static constexpr Item bareIn[] = {{"First", 0}, {"Max", 1}};
+    static constexpr std::string_view bareOut[] = {"First", "Max"};
+    static constexpr Item controlIn[] = {{"NORM_First", 0}, {"NORM_Maximum", 1}};
+    static constexpr std::string_view controlOut[] = {"NORM_First", "NORM_Maximum", "NORM_MAX"};
+    static constexpr EnumSpec specs[] = {
+        {"ELifetimeCondition", u"ELifetimeCondition", condIn, condOut},
+        {"EEmissionPatternTypeEnum", u"EEmissionPatternTypeEnum", chaosIn, chaosOut},
+        {"EAlignObjectsBoxPoint", u"EAlignObjectsBoxPoint", boxIn, boxOut},
+        {"EBareMax", u"EBareMax", bareIn, bareOut},
+        {"ENormalEnum", u"ENormalEnum", controlIn, controlOut},
+    };
+
+    constexpr std::uint64_t base = 0x140000000;
+    constexpr std::uint32_t entry = 0x1000, startup = 0x1040, init = 0x1080, stub = 0x1200;
+    constexpr std::uint32_t pkgFn = 0x1220, clsFn = 0x1260, getter = 0x12A0, strFn = 0x12C0, enumFn = 0x1300;
+    constexpr std::uint32_t initializers = 0x3000, pkgParams = 0x3020, clsParams = 0x3050, deps = 0x30A0;
+    constexpr std::uint32_t strParams = 0x30B0, propPtrs = 0x3100, prop0 = 0x3110, enumParams = 0x3160;
+    constexpr std::uint32_t enumArrays = 0x3300, stringsStart = 0x3600, info = 0x5000;
+
+    MemorySource source;
+    source.bytes.resize(0x6000);
+    auto& bytes = source.bytes;
+    put<std::uint32_t>(bytes, 0x3C, 0x80);
+    put<std::uint32_t>(bytes, 0x80, 0x4550);
+    put<std::uint16_t>(bytes, 0x84, 0x8664);
+    put<std::uint16_t>(bytes, 0x86, 3);
+    put<std::uint16_t>(bytes, 0x94, 240);
+    put<std::uint16_t>(bytes, 0x98, 0x20B);
+    put<std::uint32_t>(bytes, 0x98 + 16, entry);
+    put<std::uint64_t>(bytes, 0x98 + 24, base);
+    put<std::uint32_t>(bytes, 0x98 + 108, 16);
+    put<std::uint32_t>(bytes, 0x98 + 112 + 24, 0x4E00);
+    put<std::uint32_t>(bytes, 0x98 + 112 + 28, 12);
+    constexpr std::array names{".text", ".rdata", ".data"};
+    constexpr std::array flags{0x60000020u, 0x40000040u, 0xC0000040u};
+    for (std::uint32_t i = 0; i < names.size(); i++) {
+        const std::size_t at = 0x188 + 40 * i;
+        std::memcpy(bytes.data() + at, names[i], std::strlen(names[i]));
+        const std::uint32_t size = i == 2 ? 0x1000 : 0x2000;
+        const std::uint32_t rva = 0x1000 + 0x2000 * i;
+        put<std::uint32_t>(bytes, at + 8, size);
+        put<std::uint32_t>(bytes, at + 12, rva);
+        put<std::uint32_t>(bytes, at + 16, size);
+        put<std::uint32_t>(bytes, at + 20, rva);
+        put<std::uint32_t>(bytes, at + 36, flags[i]);
+    }
+
+    std::uint32_t textCursor = stringsStart;
+    const auto addUtf8 = [&](const char* value) {
+        const std::uint32_t at = textCursor;
+        const std::size_t size = std::strlen(value) + 1;
+        std::memcpy(bytes.data() + at, value, size);
+        textCursor += std::uint32_t((size + 1) & ~std::size_t(1));
+        return at;
+    };
+    const auto addUtf16 = [&](const char16_t* value) {
+        const std::uint32_t at = textCursor;
+        std::size_t len = 0;
+        while (value[len] != 0) len++;
+        const std::size_t size = (len + 1) * sizeof(char16_t);
+        std::memcpy(bytes.data() + at, value, size);
+        textCursor += std::uint32_t(size);
+        return at;
+    };
+    const auto ptr = [&](std::uint32_t at, std::uint32_t rva) { put<std::uint64_t>(bytes, at, base + rva); };
+
+    std::uint32_t code = 0;
+    const auto emit = [&](std::initializer_list<unsigned char> ops) {
+        for (const unsigned char op : ops) bytes[code++] = std::byte(op);
+    };
+    const auto rel = [&](std::uint32_t target) {
+        put(bytes, code, std::int32_t(target - (code + 4)));
+        code += 4;
+    };
+    const auto call = [&](std::uint32_t target) { emit({0xE8}); rel(target); };
+    const auto lea = [&](int reg, std::uint32_t target) {
+        emit({static_cast<unsigned char>(0x48 | (reg >= 8 ? 4 : 0)), 0x8D, static_cast<unsigned char>(0x05 | ((reg & 7) << 3))});
+        rel(target);
+    };
+    const auto paramFn = [&](std::uint32_t fn, std::uint32_t table) {
+        code = fn;
+        lea(1, info);
+        lea(2, table);
+        call(stub);
+        emit({0xC3});
+    };
+
+    const std::uint32_t pkgWide = addUtf16(u"/Script/CoreUObject");
+    const std::uint32_t clsWide = addUtf16(u"UObject");
+    const std::uint32_t strWide = addUtf16(u"Vector");
+    ptr(initializers, init);
+    ptr(pkgParams, addUtf8("/Script/CoreUObject"));
+    ptr(clsParams, getter);
+    ptr(clsParams + 0x18, deps);
+    ptr(deps, pkgFn);
+    put<std::uint32_t>(bytes, clsParams + 0x38, 1);
+    ptr(strParams, pkgFn);
+    ptr(strParams + 0x18, addUtf8("Vector"));
+    ptr(strParams + 0x30, propPtrs);
+    put<std::uint32_t>(bytes, strParams + 0x38, 1);
+    ptr(propPtrs, prop0);
+    ptr(prop0, addUtf8("X"));
+    put<std::uint8_t>(bytes, prop0 + 0x18, 2);
+    put<std::uint32_t>(bytes, prop0 + 0x20, 1);
+
+    paramFn(pkgFn, pkgParams);
+    paramFn(clsFn, clsParams);
+    paramFn(strFn, strParams);
+    code = stub; emit({0xC3});
+    code = getter; emit({0xC3});
+    code = entry; call(startup); emit({0xC3});
+    code = startup; lea(1, initializers); lea(2, initializers + 8); call(stub); emit({0xC3});
+
+    std::array<std::uint32_t, std::size(specs)> enumWides{};
+    std::uint32_t arrayCursor = enumArrays;
+    for (std::size_t i = 0; i < std::size(specs); i++) {
+        enumWides[i] = addUtf16(specs[i].wide);
+        const std::uint32_t fn = enumFn + std::uint32_t(i * 0x20);
+        const std::uint32_t table = enumParams + std::uint32_t(i * 0x30);
+        const std::uint32_t nameUtf8 = addUtf8(specs[i].name);
+        ptr(table, pkgFn);
+        ptr(table + 0x10, nameUtf8);
+        ptr(table + 0x18, nameUtf8);
+        ptr(table + 0x20, arrayCursor);
+        put<std::uint32_t>(bytes, table + 0x28, std::uint32_t(specs[i].input.size()));
+        for (const Item& item : specs[i].input) {
+            ptr(arrayCursor, addUtf8(item.full));
+            put<std::uint64_t>(bytes, arrayCursor + 8, item.value);
+            arrayCursor += 16;
+        }
+        paramFn(fn, table);
+    }
+
+    code = init;
+    lea(1, clsFn); lea(2, getter); lea(8, clsWide); lea(9, pkgWide); call(stub);
+    lea(1, strFn); lea(2, pkgWide); lea(8, strWide); call(stub);
+    for (std::size_t i = 0; i < std::size(specs); i++) {
+        lea(1, enumFn + std::uint32_t(i * 0x20));
+        lea(2, pkgWide);
+        lea(8, enumWides[i]);
+        call(stub);
+    }
+    emit({0xC3});
+
+    UsmapGen::Image image(source);
+    check(bool(image.open()), "UE4 enum fixture opens");
+    const auto schema = UsmapGen::readReflection(image);
+    check(bool(schema), "UE4 enum fixture reads reflection");
+    if (!schema)
+        return;
+    check(schema->enums.size() == std::size(specs), "UE4 enum count");
+    for (std::size_t i = 0; i < std::size(specs) && i < schema->enums.size(); i++) {
+        const UsmapGen::Enum& entryEnum = schema->enums[i];
+        check(schema->names.getNames()[entryEnum.name] == specs[i].name, "UE4 enum name order");
+        check(entryEnum.valueCount == specs[i].expected.size(), specs[i].name);
+        for (std::size_t j = 0; j < specs[i].expected.size() && j < entryEnum.valueCount; j++) {
+            const auto& actual = schema->names.getNames()[schema->enumValues[entryEnum.firstValue + j].name];
+            check(actual == specs[i].expected[j], specs[i].name);
+        }
+    }
+}
+
 }
 
 int main() {
@@ -286,6 +469,7 @@ int main() {
     testProtectorTextSection();
     testOptionalResourceIo();
     testEnums();
+    testExistingMaxWithoutCase();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

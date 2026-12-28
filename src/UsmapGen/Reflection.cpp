@@ -1686,7 +1686,7 @@ std::string toLower(std::string_view text) {
     return lower;
 }
 
-//! UEnum::SetEnums adds MAX unless it exists or another enum has the name; UE 4 compares the existing MAX with case.
+//! UEnum::SetEnums adds MAX unless it exists or another enum has the name; game FNames compare without case.
 void Reflection::readEnum(const TypeRecord& record) {
     const std::uint32_t name = enumNames.at(record.params);
     const std::string enumName = schema.names.getNames()[name];
@@ -1711,8 +1711,6 @@ void Reflection::readEnum(const TypeRecord& record) {
     const bool regular = std::ranges::none_of(enumerators, [](const EnumName& entry) { return entry.full.contains("::"); });
     const auto full = [&](std::string item) { return regular || item.contains("::") ? item : enumName + "::" + item; };
     const auto contains = [&](const std::string& item) {
-        if (!engine5)
-            return std::ranges::any_of(enumerators, [&](const EnumName& entry) { return entry.full == item; });
         const std::string lower = toLower(item);
         return std::ranges::any_of(enumerators, [&](const EnumName& entry) { return toLower(entry.full) == lower; });
     };
